@@ -15,25 +15,31 @@ def estimate(y, yl, x, poly='beta'):
 
     Args:
        y (Series): Low-frequency data
-       yl (DataFrame): Lags of low-frequency data
+       yl (DataFrame): Lags of low-frequency data, or None if there are no lags
        x (DataFrame): High-frequency regressors
 
     Returns:
-        scipy.optimize.OptimizeResult
+        scipy.optimize.OptimizeResult.  The parameters in ``x`` are ordered as
+        intercept, slope, weight parameters, then one coefficient per y lag.
     """
 
     weight_method = polynomial_weights(poly)
 
     xw, w = weight_method.x_weighted(x, weight_method.init_params())
 
+    yl_values = yl.values if yl is not None else None
+
     # First we do OLS to get initial parameters
-    c = np.linalg.lstsq(np.concatenate([np.ones((len(xw), 1)), xw.reshape((len(xw), 1)), yl], axis=1), y)[0]
+    regressors = [np.ones((len(xw), 1)), xw.reshape((len(xw), 1))]
+    if yl_values is not None:
+        regressors.append(yl_values)
+    c = np.linalg.lstsq(np.concatenate(regressors, axis=1), y)[0]
 
     def fun(v):
-        return ssr(v, x.values, y.values, yl.values, weight_method)
+        return ssr(v, x.values, y.values, yl_values, weight_method)
 
     def jac(v):
-        return jacobian(v, x.values, y.values, yl.values, weight_method)
+        return jacobian(v, x.values, y.values, yl_values, weight_method)
 
     opt_res = least_squares(fun,
                             np.concatenate([c[0:2], weight_method.init_params(), c[2:]]),
@@ -52,11 +58,19 @@ def forecast(xfc, yfcl, res, poly='beta'):
     """
     weight_method = polynomial_weights(poly)
 
-    a, b, theta1, theta2, lags = res.x
+    a, b, theta1, theta2 = res.x[:4]
+    ylag_params = res.x[4:]
+
+    nylags = 0 if yfcl is None else yfcl.shape[1]
+    if nylags != len(ylag_params):
+        raise ValueError(f"Model was estimated with {len(ylag_params)} y lag(s), "
+                         f"but {nylags} y lag(s) were given for the forecast")
 
     xw, w = weight_method.x_weighted(xfc.values, [theta1, theta2])
 
-    yf = a + b * xw + lags * yfcl.values[:, 0]
+    yf = a + b * xw
+    if nylags > 0:
+        yf = yf + np.dot(yfcl.values, ylag_params)
 
     return pd.DataFrame(yf, index=xfc.index, columns=['yfh'])
 
@@ -115,9 +129,9 @@ def rolling(y_in, x_in, start_date, end_date, xlag, ylag, horizon, forecast_hori
         if len(xf) - forecast_horizon <= 0:
             break
 
-        res = estimate(y, yl, x)
+        res = estimate(y, yl, x, poly=poly)
 
-        fc = forecast(xf, ylf, res)
+        fc = forecast(xf, ylf, res, poly=poly)
 
         preds.append(fc.iloc[forecast_horizon - 1].values[0])
         targets.append(yf.iloc[forecast_horizon - 1])
@@ -148,9 +162,9 @@ def recursive(y_in, x_in, start_date, end_date, xlag, ylag, horizon, forecast_ho
         if len(xf) - forecast_horizon <= 0:
             break
 
-        res = estimate(y, yl, x)
+        res = estimate(y, yl, x, poly=poly)
 
-        fc = forecast(xf, ylf, res)
+        fc = forecast(xf, ylf, res, poly=poly)
 
         preds.append(fc.iloc[forecast_horizon - 1].values[0])
         targets.append(yf.iloc[forecast_horizon - 1])
